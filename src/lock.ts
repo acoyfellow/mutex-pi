@@ -243,16 +243,16 @@ async function readOwnerMeta(lockDir: string): Promise<OwnerMeta | undefined> {
 }
 
 /**
- * Get the mtime of a lockDir. Returns 0 when unstat-able; callers treat 0
- * as "younger than any grace window" to avoid reclaiming an entry we cannot
- * verify.
+ * Get the mtime of a lockDir. Returns positive infinity when unstat-able;
+ * callers calculate a negative age and decline reclamation. This is
+ * intentionally fail-closed when the initialization grace cannot be verified.
  */
 async function lockDirMtimeMs(lockDir: string): Promise<number> {
   try {
     const s = await stat(lockDir);
     return s.mtimeMs;
   } catch {
-    return Number.POSITIVE_INFINITY; // treat as very old: safe to reclaim
+    return Number.POSITIVE_INFINITY;
   }
 }
 
