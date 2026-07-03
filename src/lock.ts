@@ -1,35 +1,104 @@
 /**
  * Cross-process, per-canonical-path advisory lock/lease.
  *
- * Semantics
- * ---------
- * - Local host only. Uses atomic `mkdir` (which is guaranteed by POSIX to be
- *   atomic on a local filesystem) as the primitive.
- * - Cooperative. Only processes that go through this primitive respect the
- *   lock. Bash, external editors, network-mounted writers, and other
+ * Scope
+ * -----
+ * - Cooperative, same-user, single local host only.
+ * - Uses POSIX-atomic `mkdir` on a local filesystem as the primitive.
+ * - Locks are keyed on the SHA-256 of the realpath-canonicalized target so
+ *   symlink aliases converge to the same lock.
+ * - The lock root is per-user under `$HOME/.cache/mutex-pi/locks` when
+ *   available, or `os.tmpdir()/mutex-pi-locks-<uid>` as a fallback, and the
+ *   root plus every lock directory is mode 0700. Shared/multi-user hosts
+ *   remain outside the guarantee: any user with mkdir permission in the same
+ *   root can DoS other users.
+ *
+ * What this is not
+ * ----------------
+ * - Not distributed. Do not use over NFS / SMB / SSHFS / other network
+ *   filesystems: atomic `mkdir` is not guaranteed and PID liveness refers to
+ *   the wrong host.
+ * - Not a sandbox. Arbitrary `bash`, external editors, and other
  *   non-cooperating writers can still race.
- * - Not distributed. Do not use this over NFS / SMB / SSHFS / Docker bind
- *   mounts with remote hosts. Remote filesystems typically do not provide
- *   atomic `mkdir`, and PID liveness checks refer to the wrong host.
- * - Symlink-safe. All paths are resolved through `fs.realpath` (with a fallback
- *   to `resolve` when the target does not yet exist) before deriving the lock
- *   identity, so aliases converge.
- * - Fail-safe recovery. Locks left by dead processes on the same host are
- *   reclaimed. Locks that stopped heartbeating past a bounded stale threshold
- *   are also reclaimed.
- * - Multi-path acquisition is deadlock-free because paths are always locked in
- *   canonical sorted order and released in reverse; if any step fails the
- *   already-taken locks are rolled back.
+ * - Not a cross-user primitive. Foreign-host metadata is treated as
+ *   unsupported and fail-closed: a lock owned by a different host is never
+ *   reclaimed on the local host.
+ *
+ * Liveness rule
+ * -------------
+ * A live same-host PID owns the lock even if its heartbeat is stale.
+ * Heartbeats are informational and never dictate whether a live holder loses
+ * the lock.
+ *
+ * Reclaim rule (fail-closed)
+ * --------------------------
+ * A caller may reclaim a lock only if all of the following hold:
+ *   1. The caller acquired the sibling per-lock reclaim mutex (atomic mkdir
+ *      of `<lockDir>.reclaim`).
+ *   2. A fresh re-read of owner metadata still shows the owner as
+ *      reclaimable: same host, PID not alive, OR missing/invalid metadata
+ *      and the lock directory mtime is at least `staleMs` old (initialization
+ *      grace).
+ *   3. If, after acquiring the reclaim mutex, the metadata proves alive on
+ *      the same host, reclaim is aborted regardless of heartbeat age.
+ *
+ * Reclaim itself is performed by atomically renaming `lockDir` into a
+ * per-attempt quarantine path (`<root>/.quarantine/<id>.<rand>`) while
+ * holding the reclaim mutex, then recursively removing the quarantine
+ * directory. This guarantees that a competing reclaimer cannot both see the
+ * same lockDir; whichever wins the rename is the sole reclaimer, and any new
+ * mkdir into the vacated lockDir path belongs to a subsequent, uncontested
+ * acquisition attempt.
+ *
+ * Same-user PID reuse
+ * -------------------
+ * If a lock holder dies and its PID is reused by an unrelated same-user
+ * process before reclaim, `pidIsAlive` returns true and the lock is treated
+ * as live until either (a) the reused PID also dies, or (b) the initialization
+ * grace window has passed for missing/invalid metadata. This is a documented
+ * limitation and matches the cooperative-mutex scope: bounded stalls on
+ * pathological PID reuse, never data loss.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, readFile, realpath, stat, unlink } from 'node:fs/promises';
-import { hostname, tmpdir } from 'node:os';
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 const HOST = hostname();
-const DEFAULT_LOCK_ROOT = join(tmpdir(), 'mutex-pi-locks');
+
+/**
+ * Compute the default lock root. Per-user path under $HOME/.cache when
+ * available, otherwise a UID-qualified subdirectory of tmpdir(). Both live
+ * strictly inside the invoking user's namespace and are chmod'd 0700 on
+ * first create.
+ */
+function computeDefaultLockRoot(): string {
+  const home = homedir();
+  if (home && home !== '/' && home !== '') {
+    return join(home, '.cache', 'mutex-pi', 'locks');
+  }
+  const uid = (() => {
+    try {
+      return userInfo().uid;
+    } catch {
+      return process.getuid ? process.getuid() : 0;
+    }
+  })();
+  return join(tmpdir(), `mutex-pi-locks-${uid}`);
+}
+
+const DEFAULT_LOCK_ROOT = computeDefaultLockRoot();
 
 /** Metadata written inside a lock directory. */
 export interface OwnerMeta {
@@ -56,17 +125,23 @@ export interface AcquireOptions {
   baseWaitMs?: number;
   /** Max sleep between attempts (ms). Default: 250. */
   maxWaitMs?: number;
-  /** Stale threshold in ms. Lock older than this without heartbeat is reclaimable. Default: 30000. */
+  /**
+   * Threshold in ms used only for the initialization-grace on missing or
+   * invalid metadata: a lockDir with unreadable metadata may be reclaimed
+   * only if its mtime is at least `staleMs` old. A live same-host PID is
+   * never reclaimed regardless of this value. Default: 30000.
+   */
   staleMs?: number;
   /** Abort signal. Aborting rejects with an AbortError. */
   signal?: AbortSignal;
   /** Optional debug label written into the lock metadata. */
   label?: string;
-  /** Override the lock root directory. Default: os.tmpdir()/mutex-pi-locks. */
+  /** Override the lock root directory. Default: per-user root, chmod 0700. */
   lockRoot?: string;
   /**
-   * Auto-heartbeat interval in ms. If provided (> 0), the lease refreshes the
-   * heartbeat file until released; useful for long critical sections. Default: 0 (off).
+   * Auto-heartbeat interval in ms (informational only). If provided (> 0),
+   * the lease refreshes the heartbeat file until released. Never used to
+   * decide whether a live holder loses the lock. Default: 0 (off).
    */
   heartbeatMs?: number;
 }
@@ -118,70 +193,66 @@ function lockDirFor(canonicalPath: string, lockRoot: string): string {
   return join(lockRoot, lockIdFor(canonicalPath));
 }
 
+function reclaimMutexDirFor(lockDir: string): string {
+  return `${lockDir}.reclaim`;
+}
+
+function quarantineRootFor(lockRoot: string): string {
+  return join(lockRoot, '.quarantine');
+}
+
 function pidIsAlive(pid: number, host: string): boolean {
   if (host !== HOST) {
-    // Not our host; we cannot check liveness. Treat as alive to be safe.
+    // Foreign host: unsupported. Fail-closed: treat as alive so we never
+    // reclaim across hosts.
     return true;
   }
   try {
     // Signal 0: does not send a signal, just probes existence.
     process.kill(pid, 0);
     return true;
-  } catch (err: any) {
-    if (err?.code === 'ESRCH') return false;
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | undefined)?.code;
+    if (code === 'ESRCH') return false;
     // EPERM means the process exists but we cannot signal it: still alive.
-    if (err?.code === 'EPERM') return true;
+    if (code === 'EPERM') return true;
+    // Any other error: treat as alive (conservative).
     return true;
   }
 }
 
 /**
- * Attempt to reclaim a lock whose owner is dead or whose heartbeat has gone
- * stale. Safe against races: the caller must still `mkdir` the lock dir
- * afterwards; two concurrent reclaimers cannot both create it.
+ * Read owner metadata for a lockDir. Returns undefined if missing/unreadable
+ * or invalid JSON.
  */
-async function maybeReclaim(lockDir: string, staleMs: number): Promise<boolean> {
-  const metaPath = join(lockDir, 'owner.json');
-  let meta: OwnerMeta | undefined;
+async function readOwnerMeta(lockDir: string): Promise<OwnerMeta | undefined> {
   try {
-    const raw = await readFile(metaPath, 'utf8');
-    meta = JSON.parse(raw) as OwnerMeta;
-  } catch {
-    // Missing metadata means a partial acquisition. Try to sweep.
-    try {
-      await unlink(metaPath);
-    } catch {
-      /* ignore */
+    const raw = await readFile(join(lockDir, 'owner.json'), 'utf8');
+    const parsed = JSON.parse(raw) as OwnerMeta;
+    if (
+      typeof parsed?.token !== 'string' ||
+      typeof parsed?.pid !== 'number' ||
+      typeof parsed?.host !== 'string'
+    ) {
+      return undefined;
     }
-    try {
-      const { rmdir } = await import('node:fs/promises');
-      await rmdir(lockDir);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  const now = Date.now();
-  const heartbeatAge = now - (meta.heartbeatAt ?? meta.acquiredAt ?? 0);
-  const alive = pidIsAlive(meta.pid, meta.host);
-
-  if (alive && heartbeatAge < staleMs) {
-    return false;
-  }
-
-  // Owner is dead OR heartbeat is stale. Reclaim.
-  try {
-    await unlink(metaPath);
+    return parsed;
   } catch {
-    /* metadata may already be gone */
+    return undefined;
   }
+}
+
+/**
+ * Get the mtime of a lockDir. Returns 0 when unstat-able; callers treat 0
+ * as "younger than any grace window" to avoid reclaiming an entry we cannot
+ * verify.
+ */
+async function lockDirMtimeMs(lockDir: string): Promise<number> {
   try {
-    const { rmdir } = await import('node:fs/promises');
-    await rmdir(lockDir);
-    return true;
+    const s = await stat(lockDir);
+    return s.mtimeMs;
   } catch {
-    return false;
+    return Number.POSITIVE_INFINITY; // treat as very old: safe to reclaim
   }
 }
 
@@ -205,7 +276,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function abortError(): Error {
   const e = new Error('Lock acquisition aborted');
-  (e as any).name = 'AbortError';
+  (e as { name?: string }).name = 'AbortError';
   return e;
 }
 
@@ -214,10 +285,117 @@ function jitter(base: number, cap: number): number {
   return Math.floor(base + Math.random() * (span - base));
 }
 
+/**
+ * Attempt to acquire the sibling per-lock reclaim mutex. Returns the mutex
+ * dir on success or undefined if contended. Best-effort: if we cannot make
+ * the parent, we return undefined and the caller skips reclaim this round.
+ */
+function tryAcquireReclaimMutex(lockDir: string): string | undefined {
+  const mutexDir = reclaimMutexDirFor(lockDir);
+  try {
+    mkdirSync(mutexDir, { mode: 0o700 });
+    return mutexDir;
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | undefined)?.code;
+    if (code === 'EEXIST') return undefined;
+    // Root or path missing: caller will retry after ensuring the root.
+    return undefined;
+  }
+}
+
+function releaseReclaimMutex(mutexDir: string): void {
+  try {
+    // The mutex dir has no children by construction; rmdir suffices.
+    rmdirSync(mutexDir);
+  } catch {
+    // Fall back to recursive removal on any unexpected content.
+    try {
+      rmSync(mutexDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Safely reclaim a lockDir. Returns true only if we actually moved the
+ * lockDir out of the way. Callers must not assume the lock is theirs; they
+ * must still `mkdir` afterwards and re-race.
+ *
+ * Preconditions checked internally:
+ *  - Acquire per-lock reclaim mutex.
+ *  - Re-read metadata fresh under the mutex.
+ *  - If metadata present and same-host PID alive -> abort (never reclaim
+ *    a live holder).
+ *  - If metadata present and foreign host -> abort (unsupported).
+ *  - If metadata absent/invalid -> require lockDir mtime age >= staleMs
+ *    (initialization grace).
+ *  - Move lockDir into a per-attempt quarantine path via `rename`, then
+ *    recursively remove the quarantine.
+ */
+async function safeReclaim(lockDir: string, lockRoot: string, staleMs: number): Promise<boolean> {
+  const mutexDir = tryAcquireReclaimMutex(lockDir);
+  if (!mutexDir) return false;
+  try {
+    // Fresh re-read under the mutex.
+    const meta = await readOwnerMeta(lockDir);
+    if (meta) {
+      if (meta.host !== HOST) {
+        // Foreign host: unsupported. Never reclaim.
+        return false;
+      }
+      if (pidIsAlive(meta.pid, meta.host)) {
+        // Live same-host PID: NEVER reclaim, regardless of heartbeat age.
+        return false;
+      }
+      // Same-host, dead PID -> reclaim.
+    } else {
+      // Missing/invalid metadata: require initialization grace.
+      const mtime = await lockDirMtimeMs(lockDir);
+      const age = Date.now() - mtime;
+      if (age < staleMs) {
+        return false;
+      }
+    }
+
+    // Perform atomic reclaim: rename lockDir -> quarantine/<id>.<rand>
+    const qroot = quarantineRootFor(lockRoot);
+    try {
+      mkdirSync(qroot, { recursive: true, mode: 0o700 });
+    } catch {
+      /* may already exist */
+    }
+    const qName = `${lockDir.split('/').pop()}.${randomBytes(6).toString('hex')}`;
+    const qPath = join(qroot, qName);
+
+    try {
+      renameSync(lockDir, qPath);
+    } catch (err: unknown) {
+      const code = (err as { code?: string } | undefined)?.code;
+      // If the lockDir no longer exists, someone else raced past us with a
+      // clean release. Treat as reclaim already done.
+      if (code === 'ENOENT') return true;
+      // If rename fails for other reasons (permissions, cross-device), bail
+      // out. We never fall back to unlink+rmdir: that path is the one that
+      // enabled the historical race.
+      return false;
+    }
+
+    try {
+      await rm(qPath, { recursive: true, force: true });
+    } catch {
+      /* leftover quarantine is harmless; a later gc pass could sweep. */
+    }
+    return true;
+  } finally {
+    releaseReclaimMutex(mutexDir);
+  }
+}
+
 /** Handle returned from `acquire`; call `release()` when done. */
 export class Lease {
   #released = false;
-  #heartbeatTimer: NodeJS.Timeout | undefined;
+  #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     private readonly lockDir: string,
@@ -226,7 +404,9 @@ export class Lease {
     private readonly opts: Required<Pick<AcquireOptions, 'staleMs' | 'heartbeatMs'>>,
   ) {
     if (this.opts.heartbeatMs > 0) {
-      this.#heartbeatTimer = setInterval(() => this.#heartbeat(), this.opts.heartbeatMs).unref();
+      this.#heartbeatTimer = setInterval(() => this.#heartbeat(), this.opts.heartbeatMs);
+      // Do not keep the event loop alive purely for the heartbeat.
+      this.#heartbeatTimer.unref?.();
     }
   }
 
@@ -234,13 +414,17 @@ export class Lease {
     return this.#released;
   }
 
-  /** Update the heartbeat file so remote reclaimers see us as alive. */
+  /**
+   * Update the heartbeat file. Informational only: reclaimers do not use
+   * heartbeat age to steal a lock from a live PID.
+   */
   #heartbeat(): void {
     if (this.#released) return;
     try {
       const meta = JSON.parse(readFileSync(join(this.lockDir, 'owner.json'), 'utf8')) as OwnerMeta;
       if (meta.token !== this.token) {
-        // Somebody stole our lock (should not happen under normal use).
+        // Ownership visibly transferred (should not happen with the new
+        // reclaim path). Stop.
         this.#released = true;
         if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
         return;
@@ -248,15 +432,16 @@ export class Lease {
       meta.heartbeatAt = Date.now();
       writeFileSync(join(this.lockDir, 'owner.json'), JSON.stringify(meta));
     } catch {
-      // The lock dir was reclaimed underneath us. Mark released.
+      // The lock dir was reclaimed underneath us (would require our PID to
+      // no longer be alive from the reclaimer's perspective). Mark released.
       this.#released = true;
       if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
     }
   }
 
   /**
-   * Release the lease. Only the caller holding the matching token may release.
-   * Idempotent: releasing twice is a no-op.
+   * Release the lease. Only the caller holding the matching token may
+   * release. Idempotent: releasing twice is a no-op.
    */
   async release(opts: ReleaseOptions = {}): Promise<void> {
     if (this.#released) return;
@@ -278,14 +463,10 @@ export class Lease {
       }
       return;
     }
+    // Best-effort recursive remove; a single-owner lockDir contains only
+    // owner.json, but a broken heartbeat could have left a partial write.
     try {
-      await unlink(metaPath);
-    } catch {
-      /* ignore */
-    }
-    try {
-      const { rmdir } = await import('node:fs/promises');
-      await rmdir(this.lockDir);
+      await rm(this.lockDir, { recursive: true, force: true });
     } catch {
       /* ignore */
     }
@@ -310,10 +491,22 @@ export class Lease {
       /* ignore */
     }
     try {
-      rmdirSync(this.lockDir);
+      rmSync(this.lockDir, { recursive: true, force: true });
     } catch {
       /* ignore */
     }
+  }
+}
+
+/** Ensure the lock root exists and is chmod 0700. Idempotent. */
+async function ensureLockRoot(lockRoot: string): Promise<void> {
+  await mkdir(lockRoot, { recursive: true });
+  try {
+    // Owner-only permission. Tolerate failure (e.g., root already exists
+    // owned by another user on shared hosts; documented as unsupported).
+    chmodSync(lockRoot, 0o700);
+  } catch {
+    /* ignore */
   }
 }
 
@@ -330,7 +523,7 @@ export async function acquire(path: string, options: AcquireOptions = {}): Promi
   const lockRoot = options.lockRoot ?? DEFAULT_LOCK_ROOT;
   const signal = options.signal;
 
-  await mkdir(lockRoot, { recursive: true });
+  await ensureLockRoot(lockRoot);
 
   const canonicalPath = await canonicalize(path);
   const lockDir = lockDirFor(canonicalPath, lockRoot);
@@ -345,8 +538,9 @@ export async function acquire(path: string, options: AcquireOptions = {}): Promi
       // Atomic. If lockDir exists this throws EEXIST.
       mkdirSync(lockDir, { mode: 0o700 });
       created = true;
-    } catch (err: any) {
-      if (err?.code !== 'EEXIST') throw err;
+    } catch (err: unknown) {
+      const code = (err as { code?: string } | undefined)?.code;
+      if (code !== 'EEXIST') throw err;
     }
 
     if (created) {
@@ -361,7 +555,10 @@ export async function acquire(path: string, options: AcquireOptions = {}): Promi
         ...(options.label !== undefined ? { label: options.label } : {}),
       };
       try {
-        // Write and chmod under our unique lockDir. No race window.
+        // Write metadata inside our uniquely-mkdir'd lockDir. safeReclaim
+        // will refuse to touch this lockDir until its mtime age >= staleMs,
+        // so the small window between mkdir and writeFileSync is safe
+        // against reclaimers.
         writeFileSync(join(lockDir, 'owner.json'), JSON.stringify(meta), { mode: 0o600 });
         try {
           chmodSync(lockDir, 0o700);
@@ -369,9 +566,9 @@ export async function acquire(path: string, options: AcquireOptions = {}): Promi
           /* ignore */
         }
       } catch (err) {
-        // If metadata write fails, drop the empty lock dir and rethrow.
+        // If metadata write fails, remove the empty lock dir and rethrow.
         try {
-          rmdirSync(lockDir);
+          rmSync(lockDir, { recursive: true, force: true });
         } catch {
           /* ignore */
         }
@@ -380,8 +577,8 @@ export async function acquire(path: string, options: AcquireOptions = {}): Promi
       return new Lease(lockDir, canonicalPath, token, { staleMs, heartbeatMs });
     }
 
-    // Contended. Try to reclaim if dead/stale, then retry.
-    await maybeReclaim(lockDir, staleMs);
+    // Contended. Try safe reclaim (fail-closed, atomic, single-reclaimer).
+    await safeReclaim(lockDir, lockRoot, staleMs);
 
     if (Date.now() >= deadline) {
       throw new LockTimeoutError(
@@ -418,30 +615,25 @@ export async function tryAcquire(
  * rolled back before re-throwing.
  *
  * Returns leases in the same canonical-sorted order used for acquisition.
- * Callers should release in reverse order (this is what `release` on the
- * returned array does when iterated bottom-up).
+ * Callers should release in reverse order.
  */
 export async function acquireAll(
   paths: readonly string[],
   options: AcquireOptions = {},
 ): Promise<Lease[]> {
-  // Canonicalize + dedupe + sort by canonical path.
-  const canonMap = new Map<string, string>();
+  // Canonicalize + dedupe by canonical -> keep first original path seen.
+  const canonToOriginal = new Map<string, string>();
   for (const p of paths) {
     const c = await canonicalize(p);
-    if (!canonMap.has(c)) canonMap.set(c, p);
+    if (!canonToOriginal.has(c)) canonToOriginal.set(c, p);
   }
-  const ordered = [...canonMap.values()].sort((a, b) => {
-    // Sort by canonical (map key is canonical), but we need original to feed
-    // acquire so that any external logging matches user-supplied paths.
-    const ca = [...canonMap.entries()].find(([, orig]) => orig === a)?.[0] ?? a;
-    const cb = [...canonMap.entries()].find(([, orig]) => orig === b)?.[0] ?? b;
-    return ca < cb ? -1 : ca > cb ? 1 : 0;
-  });
+  // Sort by canonical to guarantee a global order.
+  const canonSorted = [...canonToOriginal.keys()].sort();
+  const originalsInOrder = canonSorted.map((c) => canonToOriginal.get(c) as string);
 
   const leases: Lease[] = [];
   try {
-    for (const p of ordered) {
+    for (const p of originalsInOrder) {
       const lease = await acquire(p, options);
       leases.push(lease);
     }
@@ -499,12 +691,7 @@ export async function inspect(
   const lockRoot = options.lockRoot ?? DEFAULT_LOCK_ROOT;
   const canonicalPath = await canonicalize(path);
   const dir = lockDirFor(canonicalPath, lockRoot);
-  try {
-    const raw = await readFile(join(dir, 'owner.json'), 'utf8');
-    return JSON.parse(raw) as OwnerMeta;
-  } catch {
-    return undefined;
-  }
+  return readOwnerMeta(dir);
 }
 
 /**

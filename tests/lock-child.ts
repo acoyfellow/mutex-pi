@@ -30,8 +30,10 @@ async function main(): Promise<void> {
   const exitWith = get('exit-with', 'release');
   const marker = get('marker', 'CHILD_HELD');
   const timeoutMs = Number(get('timeout-ms', '10000'));
+  const heartbeatMs = Number(get('heartbeat-ms', '250'));
+  const staleMs = Number(get('stale-ms', '30000'));
 
-  const lease = await acquire(path, { lockRoot, timeoutMs, heartbeatMs: 250 });
+  const lease = await acquire(path, { lockRoot, timeoutMs, heartbeatMs, staleMs });
   // Signal to parent that we hold the lock.
   process.stdout.write(`${marker} ${lease.token}\n`);
 

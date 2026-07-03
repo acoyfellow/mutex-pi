@@ -1,41 +1,92 @@
 #!/usr/bin/env bash
-# Actual-Pi smoke test. Requires a real `pi` on PATH (Pi 0.80+).
+# Actual-Pi smoke test. Drives read → edit → read against the running
+# extension in Pi print-mode and verifies the on-disk result exactly. Any
+# failure exits non-zero.
 #
-# Exercises: load the extension via `pi -e`, drive read → edit → write on a
-# scratch file in print mode, and inspect the results. This is a live check
-# of extension compatibility, not a correctness proof — the correctness
-# proofs live in `bun test`.
+# Env overrides:
+#   PI_BIN         path to the pi binary (default: pi on PATH)
+#   PI_PROVIDER    provider name (default: opencode.cloudflare.dev)
+#   PI_MODEL       model id (default: claude-sonnet-5)
+#   PI_SMOKE_KEEP  set to any non-empty value to preserve the scratch dir
+#                  and print its path on exit for post-mortem inspection
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
 
-if ! command -v pi >/dev/null 2>&1; then
-  echo "pi not on PATH; skipping smoke test." >&2
-  exit 0
+PI_BIN="${PI_BIN:-pi}"
+PI_PROVIDER="${PI_PROVIDER:-opencode.cloudflare.dev}"
+PI_MODEL="${PI_MODEL:-claude-sonnet-5}"
+
+if ! command -v "$PI_BIN" >/dev/null 2>&1; then
+  echo "pi not on PATH (looked for '$PI_BIN'). Set PI_BIN or install pi." >&2
+  exit 1
 fi
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+WORK="$(mktemp -d -t mutex-pi-smoke.XXXXXX)"
+cleanup() {
+  if [ -n "${PI_SMOKE_KEEP:-}" ]; then
+    echo "PI_SMOKE_KEEP set; leaving $WORK" >&2
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
 
 TARGET="$WORK/hello.txt"
 printf 'hello world\n' > "$TARGET"
 
-# Reads should now be fingerprinted. An edit should apply while holding the
-# cross-process lock, and a blind write to an existing file should fail.
-PROMPT=$(cat <<EOF
-Read the file at $TARGET. Then use the edit tool to change "world" to "mutex".
-Then use the write tool to overwrite the file with the exact new content
-"hello mutex\n". Confirm the file contents at the end.
+EXTENSION="$ROOT/src/extension.ts"
+
+PROMPT=$(cat <<'EOF'
+You are running the mutex-pi extension. Perform the following steps in order
+using the provided tools, then stop.
+
+1. Use the read tool to read the file "./hello.txt".
+2. Use the edit tool to change "world" to "mutex" in "./hello.txt".
+3. Use the read tool again to re-read "./hello.txt".
+4. Emit the exact final contents of the file on a single line prefixed with
+   "FINAL: " (do not include any surrounding quotes).
 EOF
 )
 
-# Print mode = non-interactive, no session state; extensions still load.
-pi -p --no-session -e "$ROOT/src/extension.ts" --cwd "$WORK" -- "$PROMPT" || {
-  echo "pi invocation failed (likely due to model auth or --cwd unsupported)." >&2
-  echo "This is expected in offline CI; the extension only needs to load without error." >&2
-  exit 0
-}
+# cd into the scratch cwd so relative paths in the prompt resolve there.
+# Do not use --cwd (unsupported). Do not use bare --.
+cd "$WORK"
 
-echo "smoke OK: $(cat "$TARGET")"
+# --print/-p for non-interactive execution. --no-session for ephemeral run.
+# --no-context-files avoids pulling AGENTS.md from the parent tree.
+# Positional final arg is the prompt.
+set +e
+"$PI_BIN" \
+  --print \
+  --no-session \
+  --no-context-files \
+  --provider "$PI_PROVIDER" \
+  --model "$PI_MODEL" \
+  --extension "$EXTENSION" \
+  "$PROMPT" >"$WORK/pi.out" 2>"$WORK/pi.err"
+PI_STATUS=$?
+set -e
+
+if [ $PI_STATUS -ne 0 ]; then
+  echo "pi invocation failed with exit $PI_STATUS." >&2
+  echo "stdout tail:" >&2
+  tail -n 40 "$WORK/pi.out" >&2 || true
+  echo "stderr tail:" >&2
+  tail -n 40 "$WORK/pi.err" >&2 || true
+  exit $PI_STATUS
+fi
+
+ACTUAL="$(cat "$TARGET")"
+EXPECTED='hello mutex'
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "smoke FAILED: file contents mismatch." >&2
+  echo "expected: $EXPECTED" >&2
+  echo "actual:   $ACTUAL" >&2
+  echo "pi stdout:" >&2
+  cat "$WORK/pi.out" >&2 || true
+  exit 1
+fi
+
+echo "smoke OK: $ACTUAL"

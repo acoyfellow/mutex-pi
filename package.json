@@ -19,10 +19,11 @@
     ]
   },
   "scripts": {
-    "check": "biome check src tests bench && tsc --noEmit",
+    "check": "biome check src tests bench && tsc --noEmit && bun test tests --timeout 30000",
     "test": "bun test tests --timeout 30000",
     "bench": "bun run bench/run.ts",
-    "format": "biome format --write src tests bench"
+    "format": "biome format --write src tests bench",
+    "smoke": "scripts/smoke-pi.sh"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "^0.80.0"
