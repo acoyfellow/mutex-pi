@@ -37,11 +37,11 @@ class FakePi {
   }
 }
 
-// Minimal 1x1 PNG image (67 bytes) — a real PNG with a valid IHDR + IDAT.
+// Valid 32x32 solid-red PNG generated from raw scanlines with proper CRCs.
+// It is small enough to avoid resizing, so Pi must return an actual image part.
 const TINY_PNG = Buffer.from(
-  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489000000' +
-    '0d49444154789c626200000000ffff030000060005574d61870000000049454e44ae426082',
-  'hex',
+  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==',
+  'base64',
 );
 
 // Minimal 1x1 GIF87a image (35 bytes).
@@ -98,25 +98,17 @@ describe('read override preserves image handling', () => {
       content?: Array<{ type: string; mimeType?: string; data?: unknown; text?: string }>;
     };
     expect(Array.isArray(result.content)).toBe(true);
-    // Pi's built-in image path always emits a text part starting with
-    // "Read image file [<mime>]" regardless of whether the resize step
-    // succeeded. That prefix is only produced when detectImageMimeType
-    // returned a non-null value, so its presence proves our override
-    // preserved image handling (rather than falling through to text
-    // decoding, which would have produced the raw PNG magic bytes).
     const textPart = result.content?.find((c) => c.type === 'text');
     expect(textPart).toBeDefined();
     expect(textPart?.text ?? '').toMatch(/^Read image file \[image\/png\]/);
-    // The raw PNG magic (`IHDR`) must NOT appear in the text: that would
-    // mean the buffer was UTF-8 decoded as text.
     expect(textPart?.text ?? '').not.toContain('IHDR');
-    // If resize succeeded, an image content part should also be present
-    // with the same mime type.
+
+    // Do not accept Pi's graceful "image omitted" fallback here: the shipped
+    // override claims to preserve actual image attachments, so prove it.
     const imagePart = result.content?.find((c) => c.type === 'image');
-    if (imagePart) {
-      expect(imagePart.mimeType).toBe('image/png');
-      expect(typeof imagePart.data).toBe('string');
-    }
+    expect(imagePart).toBeDefined();
+    expect(imagePart?.mimeType).toBe('image/png');
+    expect(typeof imagePart?.data).toBe('string');
   });
 
   test('GIF is detected as an image (not text-decoded)', async () => {
