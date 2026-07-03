@@ -1,0 +1,43 @@
+{
+  "name": "mutex-pi",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Cross-process file lock + optimistic stale-read guard for Pi's read/edit/write tools.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Jordan Coeyman <jcoeyman@cloudflare.com>",
+  "repository": "https://github.com/acoyfellow/mutex-pi",
+  "main": "src/extension.ts",
+  "exports": {
+    ".": "./src/extension.ts",
+    "./lock": "./src/lock.ts",
+    "./fingerprint": "./src/fingerprint.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "scripts": {
+    "check": "biome check src tests bench && tsc --noEmit",
+    "test": "bun test tests --timeout 30000",
+    "bench": "bun run bench/run.ts",
+    "format": "biome format --write src tests bench"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.80.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@earendil-works/pi-coding-agent": "^0.80.3",
+    "@types/bun": "^1.1.14",
+    "@types/node": "^22.10.0",
+    "typebox": "^1.2.0",
+    "typescript": "^5.6.3"
+  }
+}
