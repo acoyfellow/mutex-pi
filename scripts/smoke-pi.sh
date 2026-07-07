@@ -5,7 +5,7 @@
 #
 # Env overrides:
 #   PI_BIN         path to the pi binary (default: pi on PATH)
-#   PI_PROVIDER    provider name (default: opencode.cloudflare.dev)
+#   PI_PROVIDER    provider name (required; set to your Pi provider host)
 #   PI_MODEL       model id (default: claude-sonnet-5)
 #   PI_SMOKE_KEEP  set to any non-empty value to preserve the scratch dir
 #                  and print its path on exit for post-mortem inspection
@@ -15,7 +15,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 PI_BIN="${PI_BIN:-pi}"
-PI_PROVIDER="${PI_PROVIDER:-opencode.cloudflare.dev}"
+PI_PROVIDER="${PI_PROVIDER:?set PI_PROVIDER to your Pi provider host}"
 PI_MODEL="${PI_MODEL:-claude-sonnet-5}"
 
 if ! command -v "$PI_BIN" >/dev/null 2>&1; then

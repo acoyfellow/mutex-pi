@@ -99,7 +99,7 @@ scripts/smoke-pi.sh
 Environment overrides:
 
 - `PI_BIN` — pi binary path (default: `pi` on PATH).
-- `PI_PROVIDER` — provider (default: `opencode.cloudflare.dev`).
+- `PI_PROVIDER` — provider host (required; set to your Pi provider).
 - `PI_MODEL` — model id (default: `claude-sonnet-5`).
 - `PI_SMOKE_KEEP` — preserve the scratch directory for post-mortem.
 
